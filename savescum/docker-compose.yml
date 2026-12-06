@@ -1,0 +1,150 @@
+name: kafka-kraft-native-eval
+
+services:
+  kafka1:
+    build:
+      context: ./kafka
+      dockerfile: Dockerfile
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_NODE_HOST: "kafka1"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    ports:
+      - "9092"
+    networks:
+      default:
+        aliases:
+          - kafka
+    volumes:
+      - kafka1_data:/var/lib/kafka/data
+    deploy:
+      resources:
+        limits:
+          memory: 320M
+          cpus: "0.5"
+          pids: 256
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9092"]
+      interval: 250ms
+      timeout: 2s
+      retries: 120
+    labels:
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "128"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  kafka2:
+    build:
+      context: ./kafka
+      dockerfile: Dockerfile
+    environment:
+      KAFKA_NODE_ID: "2"
+      KAFKA_NODE_HOST: "kafka2"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    ports:
+      - "9092"
+    networks:
+      default:
+        aliases:
+          - kafka
+    volumes:
+      - kafka2_data:/var/lib/kafka/data
+    deploy:
+      resources:
+        limits:
+          memory: 320M
+          cpus: "0.5"
+          pids: 256
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9092"]
+      interval: 250ms
+      timeout: 2s
+      retries: 120
+    labels:
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "128"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  kafka3:
+    build:
+      context: ./kafka
+      dockerfile: Dockerfile
+    environment:
+      KAFKA_NODE_ID: "3"
+      KAFKA_NODE_HOST: "kafka3"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    ports:
+      - "9092"
+    networks:
+      default:
+        aliases:
+          - kafka
+    volumes:
+      - kafka3_data:/var/lib/kafka/data
+    deploy:
+      resources:
+        limits:
+          memory: 320M
+          cpus: "0.5"
+          pids: 256
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9092"]
+      interval: 250ms
+      timeout: 2s
+      retries: 120
+    labels:
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "128"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      KAFKA_SRV_NAME: "_kafka._tcp.kafka.default"
+      KAFKA_PORT_SRV_NAME: "_9092._tcp.kafka.default"
+      KAFKA_FALLBACK_BROKERS: "kafka1:9092,kafka2:9092,kafka3:9092"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+    networks:
+      - default
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 128
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "400"
+      savescum.faults.min_interval_ms: "600"
+      savescum.faults.max_interval_ms: "1800"
+      savescum.faults.restart_delay_ms: "250"
+      savescum.faults.sigterm_grace_ms: "4000"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "128"
+      savescum.faults.swarm: "true"
+
+networks:
+  default: {}
+
+volumes:
+  kafka1_data: {}
+  kafka2_data: {}
+  kafka3_data: {}

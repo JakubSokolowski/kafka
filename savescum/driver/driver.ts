@@ -1,0 +1,667 @@
+import * as dns from "node:dns/promises";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Kafka, logLevel } from "kafkajs";
+import * as sdk from "./savescum.ts";
+
+const KAFKA_SRV_NAME = process.env.KAFKA_SRV_NAME ?? "_kafka._tcp.kafka.default";
+const KAFKA_PORT_SRV_NAME = process.env.KAFKA_PORT_SRV_NAME ?? "_9092._tcp.kafka.default";
+const FALLBACK_BROKERS = (
+  process.env.KAFKA_FALLBACK_BROKERS ?? "kafka1:9092,kafka2:9092,kafka3:9092"
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+const TOPIC = "events";
+const NUM_PARTITIONS = 3;
+const CURSOR_GROUP = "durable-cursor";
+const WORKER_COUNT = 2;
+
+let brokers: string[] = [...FALLBACK_BROKERS];
+let kafka!: InstanceType<typeof Kafka>;
+let nextSeq = 1;
+let totalAcked = 0;
+let leaderSwitches = 0;
+
+// Per-partition producer serialization & ground truth.
+const inFlightPartition = new Set<number>();
+const cursorInFlight = new Set<number>();
+const attemptedBySeq = new Map<number, { partition: number; payload: string }>();
+const ackedByPartition = new Map<number, Map<number, { seq: number; payload: string }>>();
+const maxAckedOffset = new Map<number, number>();
+const maxObservedHigh = new Map<number, number>();
+const lastLeaderByPartition = new Map<number, number>();
+const committedCursorByPartition = new Map<number, number>();
+
+// Consumer verification maps.
+const verifiedRecords = new Map<number, Map<number, { seq: number; payload: string }>>();
+const seqToOffsetByPartition = new Map<number, Map<number, number>>();
+
+for (let p = 0; p < NUM_PARTITIONS; p++) {
+  ackedByPartition.set(p, new Map());
+  verifiedRecords.set(p, new Map());
+  seqToOffsetByPartition.set(p, new Map());
+  maxAckedOffset.set(p, -1);
+  maxObservedHigh.set(p, 0);
+  committedCursorByPartition.set(p, -1);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientKafkaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : "";
+  return (
+    /KafkaJS(Connection|RequestTimeout|NumberOfRetriesExceeded|Protocol|NonRetriable|BrokerNotFound|GroupCoordinator|Rebalance|Coordinator)/i.test(
+      name
+    ) ||
+    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|timeout|timed out|not enough|in-sync|leader|controller|coordinator|disconnected|closed|broken pipe|not available|network|rebalance|unknown topic|epoch|out of order|fenced|broker/i.test(
+      msg
+    )
+  );
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = 3000
+): Promise<{ ok: true; value: T } | { ok: false; transient: boolean; error: string }> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const value = await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("kafka op timeout")), timeoutMs);
+      }),
+    ]);
+    return { ok: true, value };
+  } catch (err) {
+    return {
+      ok: false,
+      transient: isTransientKafkaError(err),
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function verifyDnsSrv(): Promise<void> {
+  const [svcSrvs, portSrvs] = await Promise.all([
+    dns.resolveSrv(KAFKA_SRV_NAME),
+    dns.resolveSrv(KAFKA_PORT_SRV_NAME),
+  ]);
+  const svcTargets = svcSrvs.map((r) => `${r.name.replace(/\.$/, "")}:${r.port}`).sort();
+  const portTargets = portSrvs.map((r) => `${r.name.replace(/\.$/, "")}:${r.port}`).sort();
+
+  sdk.always("kafka_dns_srv_discovered_all_brokers", svcTargets.length === 3, {
+    query: KAFKA_SRV_NAME,
+    targets: svcTargets,
+  });
+  sdk.always(
+    "kafka_dns_srv_port_consistent",
+    JSON.stringify(svcTargets) === JSON.stringify(portTargets),
+    { svcTargets, portTargets }
+  );
+  if (svcTargets.length > 0) {
+    brokers = svcTargets;
+    sdk.reachable("kafka_dns_srv_ok");
+  }
+}
+
+async function verifyRuntimeCapabilities(): Promise<void> {
+  const readTrim = (p: string): string => {
+    try {
+      return fs.readFileSync(p, "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
+  const memMax = readTrim("/sys/fs/cgroup/memory.max");
+  const cpuMax = readTrim("/sys/fs/cgroup/cpu.max");
+  const cpuOnline = readTrim("/sys/devices/system/cpu/online");
+  const maxMapCount = readTrim("/proc/sys/vm/max_map_count");
+  const aioMaxNr = readTrim("/proc/sys/fs/aio-max-nr");
+
+  sdk.always("kafka_cgroup_v2_memory_limit_visible", /^\d+$/.test(memMax) && Number(memMax) > 0, {
+    memMax,
+  });
+  sdk.always("kafka_cgroup_v2_cpu_limit_visible", /^\d+\s+\d+$/.test(cpuMax), { cpuMax });
+  sdk.always("kafka_sysfs_cpu_visible", cpuOnline.length > 0, { cpuOnline });
+  sdk.always("kafka_vm_max_map_count_raised", Number(maxMapCount) >= 262144, { maxMapCount });
+  sdk.always("kafka_fs_aio_max_nr_raised", Number(aioMaxNr) >= 1048576, { aioMaxNr });
+
+  // Verify inotify (AEZ-1053).
+  const tmpFile = path.join(os.tmpdir(), "kafka-inotify-probe.properties");
+  fs.writeFileSync(tmpFile, "v=1\n");
+  const inotifyFired = await new Promise<boolean>((resolve) => {
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      try {
+        watcher.close();
+      } catch {
+        // ignore
+      }
+      resolve(ok);
+    };
+    const watcher = fs.watch(tmpFile, () => finish(true));
+    watcher.on("error", () => finish(false));
+    setTimeout(() => {
+      try {
+        fs.writeFileSync(tmpFile, "v=2\n");
+      } catch {
+        finish(false);
+      }
+    }, 20);
+    setTimeout(() => finish(false), 1000);
+  });
+  sdk.always("kafka_inotify_watch_works", inotifyFired, { tmpFile });
+}
+
+let sharedAdmin: ReturnType<InstanceType<typeof Kafka>["admin"]> | null = null;
+let sharedProducer: ReturnType<InstanceType<typeof Kafka>["producer"]> | null = null;
+
+async function ensureAdmin(): Promise<ReturnType<InstanceType<typeof Kafka>["admin"]>> {
+  if (!sharedAdmin) {
+    sharedAdmin = kafka.admin({ retry: { initialRetryTime: 100, retries: 2 } });
+    await sharedAdmin.connect();
+  }
+  return sharedAdmin;
+}
+
+async function resetAdmin(): Promise<void> {
+  if (sharedAdmin) {
+    try {
+      await sharedAdmin.disconnect();
+    } catch {
+      // ignore
+    }
+    sharedAdmin = null;
+  }
+}
+
+async function ensureProducer(): Promise<ReturnType<InstanceType<typeof Kafka>["producer"]>> {
+  if (!sharedProducer) {
+    sharedProducer = kafka.producer({
+      idempotent: true,
+      maxInFlightRequests: 1,
+      retry: { initialRetryTime: 100, retries: 2 },
+    });
+    await sharedProducer.connect();
+  }
+  return sharedProducer;
+}
+
+async function resetProducer(): Promise<void> {
+  if (sharedProducer) {
+    try {
+      await sharedProducer.disconnect();
+    } catch {
+      // ignore
+    }
+    sharedProducer = null;
+  }
+}
+
+function handleConsumedRecord(partition: number, offset: number, rawValue: string): void {
+  let parsed: { seq: number; p: number; tag: string };
+  try {
+    parsed = JSON.parse(rawValue) as { seq: number; p: number; tag: string };
+  } catch {
+    sdk.always("kafka_record_valid_json", false, { partition, offset, rawValue });
+    return;
+  }
+
+  const attempted = attemptedBySeq.get(parsed.seq);
+  sdk.always("kafka_no_corrupted_or_phantom_record", attempted !== undefined && attempted.payload === rawValue, {
+    partition,
+    offset,
+    seq: parsed.seq,
+  });
+  sdk.always("kafka_record_partition_match", parsed.p === partition, {
+    partition,
+    payloadPartition: parsed.p,
+    offset,
+  });
+
+  const ackMap = ackedByPartition.get(partition)!;
+  const acked = ackMap.get(offset);
+  if (acked) {
+    sdk.always("kafka_exact_offset_payload_match", acked.payload === rawValue, {
+      partition,
+      offset,
+      expected: acked.payload,
+      observed: rawValue,
+    });
+  }
+
+  const verMap = verifiedRecords.get(partition)!;
+  const prev = verMap.get(offset);
+  if (prev) {
+    sdk.always("kafka_immutable_committed_log", prev.payload === rawValue, {
+      partition,
+      offset,
+      first: prev.payload,
+      second: rawValue,
+    });
+  } else {
+    verMap.set(offset, { seq: parsed.seq, payload: rawValue });
+  }
+
+  // With idempotent producer, a given seq must never appear at two distinct offsets.
+  const seqMap = seqToOffsetByPartition.get(partition)!;
+  const prevOffsetForSeq = seqMap.get(parsed.seq);
+  if (prevOffsetForSeq !== undefined) {
+    sdk.always("kafka_idempotent_no_duplicate_seq", prevOffsetForSeq === offset, {
+      partition,
+      seq: parsed.seq,
+      firstOffset: prevOffsetForSeq,
+      secondOffset: offset,
+    });
+  } else {
+    seqMap.set(parsed.seq, offset);
+  }
+
+  // Verify no acknowledged offset strictly below `offset` was skipped.
+  for (const [ackOff] of ackMap.entries()) {
+    if (ackOff < offset) {
+      sdk.always("kafka_no_skipped_acked_offset", verMap.has(ackOff), {
+        partition,
+        missingOffset: ackOff,
+        observedLaterOffset: offset,
+      });
+    }
+  }
+
+  sdk.sometimes("kafka_committed_record_consumed", true);
+}
+
+async function startConsumerLoop(): Promise<void> {
+  while (true) {
+    const consumer = kafka.consumer({
+      groupId: "audit-reader",
+      sessionTimeout: 6000,
+      heartbeatInterval: 1000,
+      rebalanceTimeout: 6000,
+      retry: { initialRetryTime: 150, retries: 3 },
+    });
+    try {
+      await consumer.connect();
+      await consumer.subscribe({ topic: TOPIC, fromBeginning: true });
+      await consumer.run({
+        autoCommit: false,
+        eachMessage: async ({ partition, message }) => {
+          if (!message.value) return;
+          const off = Number(message.offset);
+          if (!Number.isFinite(off)) return;
+          handleConsumedRecord(partition, off, message.value.toString("utf8"));
+        },
+      });
+      // Keep alive until consumer crashes/disconnects.
+      await new Promise<void>((resolve) => {
+        consumer.on("consumer.crash", () => resolve());
+        consumer.on("consumer.disconnect", () => resolve());
+      });
+    } catch {
+      // Transient fault: reconnect consumer cleanly.
+    } finally {
+      try {
+        await consumer.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    await sleep(300);
+  }
+}
+
+async function setupCluster(): Promise<void> {
+  await verifyDnsSrv();
+  await verifyRuntimeCapabilities();
+
+  kafka = new Kafka({
+    clientId: "savescum-driver",
+    brokers,
+    connectionTimeout: 2000,
+    requestTimeout: 2500,
+    retry: { initialRetryTime: 100, retries: 2 },
+    logLevel: logLevel.NOTHING,
+  });
+
+  // Wait until all 3 KRaft brokers are registered and controller is active.
+  let clusterReady = false;
+  for (let i = 0; i < 160; i++) {
+    const res = await withTimeout(
+      (async () => {
+        const admin = await ensureAdmin();
+        const desc = await admin.describeCluster();
+        return desc;
+      })(),
+      2500
+    );
+    if (res.ok && res.value.brokers.length === 3 && res.value.controller !== null) {
+      clusterReady = true;
+      sdk.always("kafka_kraft_3node_cluster_formed", true, {
+        controller: res.value.controller,
+        brokerCount: res.value.brokers.length,
+      });
+      break;
+    }
+    await resetAdmin();
+    await sleep(250);
+  }
+  if (!clusterReady) {
+    throw new Error("Kafka 3-node KRaft cluster did not converge");
+  }
+
+  // Create replicated topic with min.insync.replicas=2.
+  const admin = await ensureAdmin();
+  await admin.createTopics({
+    waitForLeaders: true,
+    timeout: 10000,
+    topics: [
+      {
+        topic: TOPIC,
+        numPartitions: NUM_PARTITIONS,
+        replicationFactor: 3,
+        configEntries: [
+          { name: "min.insync.replicas", value: "2" },
+          { name: "unclean.leader.election.enable", value: "false" },
+        ],
+      },
+    ],
+  });
+
+  // Wait until all 3 partitions have leader and ISR=3.
+  let topicReady = false;
+  for (let i = 0; i < 80; i++) {
+    const meta = await admin.fetchTopicMetadata({ topics: [TOPIC] });
+    const t = meta.topics.find((x) => x.name === TOPIC);
+    if (
+      t &&
+      t.partitions.length === NUM_PARTITIONS &&
+      t.partitions.every((p) => p.leader >= 1 && p.isr.length === 3)
+    ) {
+      for (const p of t.partitions) {
+        lastLeaderByPartition.set(p.partitionId, p.leader);
+      }
+      topicReady = true;
+      break;
+    }
+    await sleep(250);
+  }
+  sdk.always("kafka_topic_all_partitions_isr3", topicReady, {});
+  if (!topicReady) {
+    throw new Error("Kafka topic partitions did not reach ISR=3");
+  }
+
+  // Produce 1 seed record to each partition with acks=all so logs & indexes exist before faults.
+  const producer = await ensureProducer();
+  for (let p = 0; p < NUM_PARTITIONS; p++) {
+    const seq = nextSeq++;
+    const payload = JSON.stringify({ seq, p, tag: "seed" });
+    attemptedBySeq.set(seq, { partition: p, payload });
+    const resp = await producer.send({
+      topic: TOPIC,
+      acks: -1,
+      timeout: 5000,
+      messages: [{ partition: p, key: `p-${p}`, value: payload }],
+    });
+    const off = Number(resp[0]?.baseOffset ?? -1);
+    sdk.always("kafka_seed_produce_ok", off >= 0, { partition: p, off });
+    ackedByPartition.get(p)!.set(off, { seq, payload });
+    maxAckedOffset.set(p, off);
+    totalAcked += 1;
+  }
+
+  sdk.reachable("kafka_kraft_setup_complete");
+}
+
+async function opProduce(): Promise<void> {
+  const partition = sdk.drawInt(0, NUM_PARTITIONS - 1);
+  if (inFlightPartition.has(partition)) return;
+  inFlightPartition.add(partition);
+  try {
+    const seq = nextSeq++;
+    const payload = JSON.stringify({ seq, p: partition, tag: `w-${seq}` });
+    attemptedBySeq.set(seq, { partition, payload });
+    const prevMax = maxAckedOffset.get(partition) ?? -1;
+
+    sdk.op("kafka_produce", { partition, seq });
+    const res = await withTimeout(
+      (async () => {
+        const prod = await ensureProducer();
+        return await prod.send({
+          topic: TOPIC,
+          acks: -1,
+          timeout: 2000,
+          messages: [{ partition, key: `k-${seq % 8}`, value: payload }],
+        });
+      })(),
+      3000
+    );
+
+    if (!res.ok) {
+      sdk.always("kafka_produce_no_unexpected_error", res.transient, {
+        partition,
+        seq,
+        error: res.error,
+      });
+      await resetProducer();
+      return;
+    }
+
+    const baseOff = Number(res.value[0]?.baseOffset ?? -1);
+    sdk.always("kafka_producer_valid_offset", baseOff >= 0, { partition, baseOff });
+    sdk.always("kafka_producer_monotonic_offset", baseOff > prevMax, {
+      partition,
+      observed: baseOff,
+      prevMax,
+    });
+    const ackMap = ackedByPartition.get(partition)!;
+    sdk.always("kafka_producer_unique_offset", !ackMap.has(baseOff), {
+      partition,
+      baseOff,
+    });
+    ackMap.set(baseOff, { seq, payload });
+    maxAckedOffset.set(partition, baseOff);
+    totalAcked += 1;
+
+    sdk.sometimes("kafka_acks_all_produce_succeeded", true);
+    sdk.explore("kafka_acked_records", String(Math.min(totalAcked, 30)));
+  } finally {
+    inFlightPartition.delete(partition);
+  }
+}
+
+async function opAuditOffsetsAndMetadata(): Promise<void> {
+  sdk.op("kafka_audit");
+  // Snapshot ground-truth watermarks BEFORE issuing RPCs so concurrent produces don't race.
+  const expectedMinHigh = new Map<number, number>();
+  const minObservedBefore = new Map<number, number>();
+  for (let p = 0; p < NUM_PARTITIONS; p++) {
+    expectedMinHigh.set(p, (maxAckedOffset.get(p) ?? -1) + 1);
+    minObservedBefore.set(p, maxObservedHigh.get(p) ?? 0);
+  }
+
+  const offRes = await withTimeout(
+    (async () => {
+      const admin = await ensureAdmin();
+      const [offsets, meta] = await Promise.all([
+        admin.fetchTopicOffsets(TOPIC),
+        admin.fetchTopicMetadata({ topics: [TOPIC] }),
+      ]);
+      return { offsets, meta };
+    })(),
+    3000
+  );
+
+  if (!offRes.ok) {
+    sdk.always("kafka_audit_no_unexpected_error", offRes.transient, {
+      error: offRes.error,
+    });
+    await resetAdmin();
+    return;
+  }
+
+  const { offsets, meta } = offRes.value;
+  for (const o of offsets) {
+    const high = Number(o.high);
+    if (!Number.isFinite(high)) continue;
+    const minAckHigh = expectedMinHigh.get(o.partition) ?? 0;
+    const minObsHigh = minObservedBefore.get(o.partition) ?? 0;
+
+    sdk.always("kafka_no_lost_acks_hwm", high >= minAckHigh, {
+      partition: o.partition,
+      observedHigh: high,
+      expectedMinHigh: minAckHigh,
+    });
+    sdk.always("kafka_hwm_monotonic", high >= minObsHigh, {
+      partition: o.partition,
+      observedHigh: high,
+      minObservedBefore: minObsHigh,
+    });
+    if (high > (maxObservedHigh.get(o.partition) ?? 0)) {
+      maxObservedHigh.set(o.partition, high);
+    }
+  }
+
+  const topicMeta = meta.topics.find((t) => t.name === TOPIC);
+  sdk.always(
+    "kafka_topic_partition_count_preserved",
+    topicMeta !== undefined && topicMeta.partitions.length === NUM_PARTITIONS,
+    { found: topicMeta?.partitions.length ?? 0 }
+  );
+  if (topicMeta) {
+    for (const p of topicMeta.partitions) {
+      sdk.always(
+        "kafka_valid_partition_leader",
+        p.replicas.length === 3 && (p.leader < 0 || p.replicas.includes(p.leader)),
+        { partition: p.partitionId, leader: p.leader, replicas: p.replicas, isr: p.isr }
+      );
+      const prevLeader = lastLeaderByPartition.get(p.partitionId);
+      if (p.leader >= 1 && prevLeader !== undefined && prevLeader !== p.leader) {
+        leaderSwitches += 1;
+        sdk.sometimes("kafka_partition_leader_switched", true);
+        sdk.explore("kafka_leader_switches", String(Math.min(leaderSwitches, 8)));
+      }
+      if (p.leader >= 1) {
+        lastLeaderByPartition.set(p.partitionId, p.leader);
+      }
+    }
+  }
+  sdk.sometimes("kafka_audit_succeeded", true);
+}
+
+async function opDurableCursorOffset(): Promise<void> {
+  const partition = sdk.drawInt(0, NUM_PARTITIONS - 1);
+  if (cursorInFlight.has(partition)) return;
+  cursorInFlight.add(partition);
+  try {
+    const targetOffset = (maxAckedOffset.get(partition) ?? -1) + 1;
+    const prevCommitted = committedCursorByPartition.get(partition) ?? -1;
+    if (targetOffset <= prevCommitted) return;
+
+    sdk.op("kafka_commit_cursor", { partition, targetOffset });
+    const setRes = await withTimeout(
+      (async () => {
+        const admin = await ensureAdmin();
+        await admin.setOffsets({
+          groupId: CURSOR_GROUP,
+          topic: TOPIC,
+          partitions: [{ partition, offset: String(targetOffset) }],
+        });
+        return true;
+      })(),
+      3000
+    );
+
+    if (!setRes.ok) {
+      sdk.always("kafka_cursor_commit_no_unexpected_error", setRes.transient, {
+        partition,
+        targetOffset,
+        error: setRes.error,
+      });
+      await resetAdmin();
+      return;
+    }
+
+    if (targetOffset > (committedCursorByPartition.get(partition) ?? -1)) {
+      committedCursorByPartition.set(partition, targetOffset);
+    }
+    sdk.sometimes("kafka_cursor_offset_committed", true);
+
+    // Read committed offsets back from __consumer_offsets and assert no regression.
+    const minExpected = committedCursorByPartition.get(partition) ?? -1;
+    const fetchRes = await withTimeout(
+      (async () => {
+        const admin = await ensureAdmin();
+        return await admin.fetchOffsets({ groupId: CURSOR_GROUP, topics: [TOPIC] });
+      })(),
+      3000
+    );
+    if (fetchRes.ok) {
+      const topicEntry = fetchRes.value.find((t) => t.topic === TOPIC);
+      const partEntry = topicEntry?.partitions.find((p) => p.partition === partition);
+      if (partEntry) {
+        const obs = Number(partEntry.offset);
+        sdk.always("kafka_committed_offset_no_regression", obs >= minExpected, {
+          partition,
+          observed: obs,
+          minExpected,
+        });
+      }
+    }
+  } finally {
+    cursorInFlight.delete(partition);
+  }
+}
+
+async function workerLoop(workerId: number): Promise<void> {
+  while (true) {
+    const choice = sdk.drawWeighted<string>([
+      [50, "produce"],
+      [35, "audit"],
+      [15, "cursor"],
+    ]);
+    try {
+      switch (choice) {
+        case "produce":
+          await opProduce();
+          break;
+        case "audit":
+          await opAuditOffsetsAndMetadata();
+          break;
+        case "cursor":
+          await opDurableCursorOffset();
+          break;
+      }
+    } catch (err) {
+      sdk.always("kafka_worker_no_uncaught_error", false, {
+        workerId,
+        choice,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    await sleep(sdk.drawInt(20, 70));
+  }
+}
+
+async function main(): Promise<void> {
+  await setupCluster();
+  // Start background consumer after setup so it streams committed records continuously.
+  void startConsumerLoop();
+  sdk.setupComplete();
+  await sdk.flush();
+  await Promise.all(Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i)));
+}
+
+main().catch((err) => {
+  console.error("[kafka-driver] fatal:", err);
+  process.exit(1);
+});
