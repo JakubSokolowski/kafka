@@ -167,44 +167,49 @@ let sharedAdmin: ReturnType<InstanceType<typeof Kafka>["admin"]> | null = null;
 let sharedProducer: ReturnType<InstanceType<typeof Kafka>["producer"]> | null = null;
 
 async function ensureAdmin(): Promise<ReturnType<InstanceType<typeof Kafka>["admin"]>> {
-  if (!sharedAdmin) {
-    sharedAdmin = kafka.admin({ retry: { initialRetryTime: 100, retries: 2 } });
-    await sharedAdmin.connect();
-  }
-  return sharedAdmin;
+  if (sharedAdmin) return sharedAdmin;
+  const admin = kafka.admin({ retry: { initialRetryTime: 100, retries: 2 } });
+  await admin.connect();
+  sharedAdmin = admin;
+  return admin;
 }
 
 async function resetAdmin(): Promise<void> {
-  if (sharedAdmin) {
+  const prev = sharedAdmin;
+  sharedAdmin = null;
+  if (prev) {
     try {
-      await sharedAdmin.disconnect();
+      await prev.disconnect();
     } catch {
       // ignore
     }
-    sharedAdmin = null;
   }
 }
 
 async function ensureProducer(): Promise<ReturnType<InstanceType<typeof Kafka>["producer"]>> {
-  if (!sharedProducer) {
-    sharedProducer = kafka.producer({
-      idempotent: true,
-      maxInFlightRequests: 1,
-      retry: { initialRetryTime: 100, retries: 2 },
-    });
-    await sharedProducer.connect();
-  }
-  return sharedProducer;
+  if (sharedProducer) return sharedProducer;
+  // Disable kafkajs internal retries because kafkajs v2.2.4 has a client bug
+  // (sendMessages.js:87-88) that increments eosManager sequence numbers BEFORE
+  // sending, causing client-side retries to emit duplicate batches with new sequence numbers.
+  const producer = kafka.producer({
+    idempotent: true,
+    maxInFlightRequests: 1,
+    retry: { initialRetryTime: 100, retries: 0 },
+  });
+  await producer.connect();
+  sharedProducer = producer;
+  return producer;
 }
 
 async function resetProducer(): Promise<void> {
-  if (sharedProducer) {
+  const prev = sharedProducer;
+  sharedProducer = null;
+  if (prev) {
     try {
-      await sharedProducer.disconnect();
+      await prev.disconnect();
     } catch {
       // ignore
     }
-    sharedProducer = null;
   }
 }
 
