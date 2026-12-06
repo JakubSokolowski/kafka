@@ -28,6 +28,7 @@ let leaderSwitches = 0;
 // Per-partition producer serialization & ground truth.
 const inFlightPartition = new Set<number>();
 const cursorInFlight = new Set<number>();
+let adminInFlight = false;
 const attemptedBySeq = new Map<number, { partition: number; payload: string }>();
 const ackedByPartition = new Map<number, Map<number, { seq: number; payload: string }>>();
 const maxAckedOffset = new Map<number, number>();
@@ -526,88 +527,95 @@ async function opProduce(): Promise<void> {
 }
 
 async function opAuditOffsetsAndMetadata(): Promise<void> {
-  sdk.op("kafka_audit");
-  // Snapshot ground-truth watermarks BEFORE issuing RPCs so concurrent produces don't race.
-  const expectedMinHigh = new Map<number, number>();
-  const minObservedBefore = new Map<number, number>();
-  for (let p = 0; p < NUM_PARTITIONS; p++) {
-    expectedMinHigh.set(p, (maxAckedOffset.get(p) ?? -1) + 1);
-    minObservedBefore.set(p, maxObservedHigh.get(p) ?? 0);
-  }
-
-  const offRes = await withTimeout(
-    (async () => {
-      const admin = await ensureAdmin();
-      const [offsets, meta] = await Promise.all([
-        admin.fetchTopicOffsets(TOPIC),
-        admin.fetchTopicMetadata({ topics: [TOPIC] }),
-      ]);
-      return { offsets, meta };
-    })(),
-    3000
-  );
-
-  if (!offRes.ok) {
-    sdk.always("kafka_audit_no_unexpected_error", offRes.transient, {
-      error: offRes.error,
-    });
-    await resetAdmin();
-    return;
-  }
-
-  const { offsets, meta } = offRes.value;
-  for (const o of offsets) {
-    const high = Number(o.high);
-    if (!Number.isFinite(high)) continue;
-    const minAckHigh = expectedMinHigh.get(o.partition) ?? 0;
-    const minObsHigh = minObservedBefore.get(o.partition) ?? 0;
-
-    sdk.always("kafka_no_lost_acks_hwm", high >= minAckHigh, {
-      partition: o.partition,
-      observedHigh: high,
-      expectedMinHigh: minAckHigh,
-    });
-    sdk.always("kafka_hwm_monotonic", high >= minObsHigh, {
-      partition: o.partition,
-      observedHigh: high,
-      minObservedBefore: minObsHigh,
-    });
-    if (high > (maxObservedHigh.get(o.partition) ?? 0)) {
-      maxObservedHigh.set(o.partition, high);
+  if (adminInFlight) return;
+  adminInFlight = true;
+  try {
+    sdk.op("kafka_audit");
+    // Snapshot ground-truth watermarks BEFORE issuing RPCs so concurrent produces don't race.
+    const expectedMinHigh = new Map<number, number>();
+    const minObservedBefore = new Map<number, number>();
+    for (let p = 0; p < NUM_PARTITIONS; p++) {
+      expectedMinHigh.set(p, (maxAckedOffset.get(p) ?? -1) + 1);
+      minObservedBefore.set(p, maxObservedHigh.get(p) ?? 0);
     }
-  }
 
-  const topicMeta = meta.topics.find((t) => t.name === TOPIC);
-  sdk.always(
-    "kafka_topic_partition_count_preserved",
-    topicMeta !== undefined && topicMeta.partitions.length === NUM_PARTITIONS,
-    { found: topicMeta?.partitions.length ?? 0 }
-  );
-  if (topicMeta) {
-    for (const p of topicMeta.partitions) {
-      sdk.always(
-        "kafka_valid_partition_leader",
-        p.replicas.length === 3 && (p.leader < 0 || p.replicas.includes(p.leader)),
-        { partition: p.partitionId, leader: p.leader, replicas: p.replicas, isr: p.isr }
-      );
-      const prevLeader = lastLeaderByPartition.get(p.partitionId);
-      if (p.leader >= 1 && prevLeader !== undefined && prevLeader !== p.leader) {
-        leaderSwitches += 1;
-        sdk.sometimes("kafka_partition_leader_switched", true);
-        sdk.explore("kafka_leader_switches", String(Math.min(leaderSwitches, 8)));
-      }
-      if (p.leader >= 1) {
-        lastLeaderByPartition.set(p.partitionId, p.leader);
+    const offRes = await withTimeout(
+      (async () => {
+        const admin = await ensureAdmin();
+        const [offsets, meta] = await Promise.all([
+          admin.fetchTopicOffsets(TOPIC),
+          admin.fetchTopicMetadata({ topics: [TOPIC] }),
+        ]);
+        return { offsets, meta };
+      })(),
+      3000
+    );
+
+    if (!offRes.ok) {
+      sdk.always("kafka_audit_no_unexpected_error", offRes.transient, {
+        error: offRes.error,
+      });
+      await resetAdmin();
+      return;
+    }
+
+    const { offsets, meta } = offRes.value;
+    for (const o of offsets) {
+      const high = Number(o.high);
+      if (!Number.isFinite(high)) continue;
+      const minAckHigh = expectedMinHigh.get(o.partition) ?? 0;
+      const minObsHigh = minObservedBefore.get(o.partition) ?? 0;
+
+      sdk.always("kafka_no_lost_acks_hwm", high >= minAckHigh, {
+        partition: o.partition,
+        observedHigh: high,
+        expectedMinHigh: minAckHigh,
+      });
+      sdk.always("kafka_hwm_monotonic", high >= minObsHigh, {
+        partition: o.partition,
+        observedHigh: high,
+        minObservedBefore: minObsHigh,
+      });
+      if (high > (maxObservedHigh.get(o.partition) ?? 0)) {
+        maxObservedHigh.set(o.partition, high);
       }
     }
+
+    const topicMeta = meta.topics.find((t) => t.name === TOPIC);
+    sdk.always(
+      "kafka_topic_partition_count_preserved",
+      topicMeta !== undefined && topicMeta.partitions.length === NUM_PARTITIONS,
+      { found: topicMeta?.partitions.length ?? 0 }
+    );
+    if (topicMeta) {
+      for (const p of topicMeta.partitions) {
+        sdk.always(
+          "kafka_valid_partition_leader",
+          p.replicas.length === 3 && (p.leader < 0 || p.replicas.includes(p.leader)),
+          { partition: p.partitionId, leader: p.leader, replicas: p.replicas, isr: p.isr }
+        );
+        const prevLeader = lastLeaderByPartition.get(p.partitionId);
+        if (p.leader >= 1 && prevLeader !== undefined && prevLeader !== p.leader) {
+          leaderSwitches += 1;
+          sdk.sometimes("kafka_partition_leader_switched", true);
+          sdk.explore("kafka_leader_switches", String(Math.min(leaderSwitches, 8)));
+        }
+        if (p.leader >= 1) {
+          lastLeaderByPartition.set(p.partitionId, p.leader);
+        }
+      }
+    }
+    sdk.sometimes("kafka_audit_succeeded", true);
+  } finally {
+    adminInFlight = false;
   }
-  sdk.sometimes("kafka_audit_succeeded", true);
 }
 
 async function opDurableCursorOffset(): Promise<void> {
   const partition = sdk.drawInt(0, NUM_PARTITIONS - 1);
-  if (cursorInFlight.has(partition)) return;
+  if (cursorInFlight.has(partition) || adminInFlight) return;
   cursorInFlight.add(partition);
+  adminInFlight = true;
   try {
     const targetOffset = (maxAckedOffset.get(partition) ?? -1) + 1;
     const prevCommitted = committedCursorByPartition.get(partition) ?? -1;
@@ -665,6 +673,7 @@ async function opDurableCursorOffset(): Promise<void> {
     }
   } finally {
     cursorInFlight.delete(partition);
+    adminInFlight = false;
   }
 }
 
