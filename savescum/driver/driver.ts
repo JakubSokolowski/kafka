@@ -360,38 +360,66 @@ async function setupCluster(): Promise<void> {
   }
 
   // Create replicated topic with min.insync.replicas=2.
-  const admin = await ensureAdmin();
-  await admin.createTopics({
-    waitForLeaders: true,
-    timeout: 10000,
-    topics: [
-      {
-        topic: TOPIC,
-        numPartitions: NUM_PARTITIONS,
-        replicationFactor: 3,
-        configEntries: [
-          { name: "min.insync.replicas", value: "2" },
-          { name: "unclean.leader.election.enable", value: "false" },
-        ],
-      },
-    ],
-  });
+  let topicCreated = false;
+  for (let i = 0; i < 40; i++) {
+    const res = await withTimeout(
+      (async () => {
+        const admin = await ensureAdmin();
+        await admin.createTopics({
+          waitForLeaders: true,
+          timeout: 5000,
+          topics: [
+            {
+              topic: TOPIC,
+              numPartitions: NUM_PARTITIONS,
+              replicationFactor: 3,
+              configEntries: [
+                { name: "min.insync.replicas", value: "2" },
+                { name: "unclean.leader.election.enable", value: "false" },
+              ],
+            },
+          ],
+        });
+        return true;
+      })(),
+      6000
+    );
+    if (res.ok) {
+      topicCreated = true;
+      break;
+    }
+    await resetAdmin();
+    await sleep(250);
+  }
+  if (!topicCreated) {
+    throw new Error("Kafka topic creation did not succeed");
+  }
 
-  // Wait until all 3 partitions have leader and ISR=3.
+  // Wait until all 3 partitions have leader and ISR=3 (metadata propagation in KRaft may lag createTopics briefly).
   let topicReady = false;
   for (let i = 0; i < 80; i++) {
-    const meta = await admin.fetchTopicMetadata({ topics: [TOPIC] });
-    const t = meta.topics.find((x) => x.name === TOPIC);
-    if (
-      t &&
-      t.partitions.length === NUM_PARTITIONS &&
-      t.partitions.every((p) => p.leader >= 1 && p.isr.length === 3)
-    ) {
-      for (const p of t.partitions) {
-        lastLeaderByPartition.set(p.partitionId, p.leader);
+    const res = await withTimeout(
+      (async () => {
+        const admin = await ensureAdmin();
+        return await admin.fetchTopicMetadata({ topics: [TOPIC] });
+      })(),
+      2500
+    );
+    if (res.ok) {
+      const t = res.value.topics.find((x) => x.name === TOPIC);
+      if (
+        t &&
+        t.partitions.length === NUM_PARTITIONS &&
+        t.partitions.every((p) => p.leader >= 1 && p.isr.length === 3)
+      ) {
+        for (const p of t.partitions) {
+          lastLeaderByPartition.set(p.partitionId, p.leader);
+        }
+        topicReady = true;
+        break;
       }
-      topicReady = true;
-      break;
+    } else {
+      await resetAdmin();
     }
     await sleep(250);
   }
@@ -401,18 +429,31 @@ async function setupCluster(): Promise<void> {
   }
 
   // Produce 1 seed record to each partition with acks=all so logs & indexes exist before faults.
-  const producer = await ensureProducer();
   for (let p = 0; p < NUM_PARTITIONS; p++) {
     const seq = nextSeq++;
     const payload = JSON.stringify({ seq, p, tag: "seed" });
     attemptedBySeq.set(seq, { partition: p, payload });
-    const resp = await producer.send({
-      topic: TOPIC,
-      acks: -1,
-      timeout: 5000,
-      messages: [{ partition: p, key: `p-${p}`, value: payload }],
-    });
-    const off = Number(resp[0]?.baseOffset ?? -1);
+    let off = -1;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const res = await withTimeout(
+        (async () => {
+          const producer = await ensureProducer();
+          return await producer.send({
+            topic: TOPIC,
+            acks: -1,
+            timeout: 5000,
+            messages: [{ partition: p, key: `p-${p}`, value: payload }],
+          });
+        })(),
+        6000
+      );
+      if (res.ok) {
+        off = Number(res.value[0]?.baseOffset ?? -1);
+        if (off >= 0) break;
+      }
+      await resetProducer();
+      await sleep(250);
+    }
     sdk.always("kafka_seed_produce_ok", off >= 0, { partition: p, off });
     ackedByPartition.get(p)!.set(off, { seq, payload });
     maxAckedOffset.set(p, off);
