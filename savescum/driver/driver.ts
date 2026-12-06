@@ -56,10 +56,10 @@ function isTransientKafkaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   const name = err instanceof Error ? err.name : "";
   return (
-    /KafkaJS(Connection|RequestTimeout|NumberOfRetriesExceeded|Protocol|NonRetriable|BrokerNotFound|GroupCoordinator|Rebalance|Coordinator)/i.test(
+    /KafkaJS(Connection|RequestTimeout|NumberOfRetriesExceeded|Protocol|NonRetriable|BrokerNotFound|GroupCoordinator|Rebalance|Coordinator|MetadataNotLoaded)/i.test(
       name
     ) ||
-    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|timeout|timed out|not enough|in-sync|leader|controller|coordinator|disconnected|closed|broken pipe|not available|network|rebalance|unknown topic|epoch|out of order|fenced|broker/i.test(
+    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|timeout|timed out|not enough|in-sync|leader|controller|coordinator|disconnected|closed|broken pipe|not available|network|rebalance|unknown topic|metadata not loaded|epoch|out of order|fenced|broker/i.test(
       msg
     )
   );
