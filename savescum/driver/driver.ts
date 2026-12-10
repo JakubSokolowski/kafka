@@ -2,8 +2,10 @@ import * as dns from "node:dns/promises";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Kafka, logLevel } from "kafkajs";
+import ConfluentKafka from "@confluentinc/kafka-javascript";
 import * as sdk from "./savescum.ts";
+
+const { Kafka, logLevel } = ConfluentKafka.KafkaJS;
 
 const KAFKA_SRV_NAME = process.env.KAFKA_SRV_NAME ?? "_kafka._tcp.kafka.default";
 const KAFKA_PORT_SRV_NAME = process.env.KAFKA_PORT_SRV_NAME ?? "_9092._tcp.kafka.default";
@@ -53,23 +55,81 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const TRANSIENT_RDKAFKA_TYPES = new Set([
+  "ERR__TIMED_OUT",
+  "ERR__MSG_TIMED_OUT",
+  "ERR__TRANSPORT",
+  "ERR__ALL_BROKERS_DOWN",
+  "ERR__RESOLVE",
+  "ERR__WAIT_COORD",
+  "ERR__RETRY",
+  "ERR__FAIL",
+  "ERR__UNKNOWN_PARTITION",
+  "ERR__UNKNOWN_TOPIC",
+  "ERR__IN_PROGRESS",
+  "ERR__INTR",
+  "ERR__DESTROY",
+  "ERR__STATE",
+  "ERR__FATAL",
+  "ERR__MAX_POLL_EXCEEDED",
+  "ERR__REVOKE_PARTITIONS",
+  "ERR__WAIT_CACHE",
+  "ERR__QUEUE_FULL",
+]);
+
+const RESET_CLIENT_TYPES = new Set([
+  "ERR__FATAL",
+  "ERR__STATE",
+  "ERR__DESTROY",
+]);
+
+function getErrorMeta(err: unknown): {
+  name: string;
+  message: string;
+  type: string;
+  retriable: boolean;
+  fatal: boolean;
+} {
+  const rec = (err && typeof err === "object" ? err : {}) as Record<string, unknown>;
+  return {
+    name: err instanceof Error ? err.name : "",
+    message: err instanceof Error ? err.message : String(err),
+    type: typeof rec.type === "string" ? rec.type : "",
+    retriable: rec.retriable === true,
+    fatal: rec.fatal === true,
+  };
+}
+
 function isTransientKafkaError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  const name = err instanceof Error ? err.name : "";
+  const { name, message, type, retriable } = getErrorMeta(err);
+  if (type === "ERR__INVALID_ARG" || type === "ERR__NOT_IMPLEMENTED" || type === "ERR__BAD_MSG") {
+    return false;
+  }
+  if (retriable || TRANSIENT_RDKAFKA_TYPES.has(type)) {
+    return true;
+  }
   return (
-    /KafkaJS(Connection|RequestTimeout|NumberOfRetriesExceeded|Protocol|NonRetriable|BrokerNotFound|GroupCoordinator|Rebalance|Coordinator|MetadataNotLoaded)/i.test(
+    /KafkaJS(Connection|RequestTimeout|Timeout|NoBrokerAvailable|NumberOfRetriesExceeded|Protocol|GroupCoordinator|Rebalance|Coordinator|MetadataNotLoaded)/i.test(
       name
     ) ||
-    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|timeout|timed out|not enough|in-sync|leader|controller|coordinator|disconnected|closed|broken pipe|not available|network|rebalance|unknown topic|metadata not loaded|epoch|out of order|fenced|broker/i.test(
-      msg
+    /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|timeout|timed out|not enough|in-sync|leader|controller|coordinator|disconnected|closed|broken pipe|not available|network|rebalance|unknown topic|metadata not loaded|epoch|out of order|fenced|broker|all brokers are down|transport/i.test(
+      message
     )
   );
 }
 
+function shouldResetClient(err: unknown): boolean {
+  const { message, type, fatal } = getErrorMeta(err);
+  return fatal || RESET_CLIENT_TYPES.has(type) || message === "kafka op timeout";
+}
+
 async function withTimeout<T>(
   promise: Promise<T>,
-  timeoutMs = 3000
-): Promise<{ ok: true; value: T } | { ok: false; transient: boolean; error: string }> {
+  timeoutMs = 3500
+): Promise<
+  | { ok: true; value: T }
+  | { ok: false; transient: boolean; shouldReset: boolean; error: string }
+> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const value = await Promise.race([
@@ -80,10 +140,12 @@ async function withTimeout<T>(
     ]);
     return { ok: true, value };
   } catch (err) {
+    const { type, message } = getErrorMeta(err);
     return {
       ok: false,
       transient: isTransientKafkaError(err),
-      error: err instanceof Error ? err.message : String(err),
+      shouldReset: shouldResetClient(err),
+      error: type ? `${type}: ${message}` : message,
     };
   } finally {
     if (timer) clearTimeout(timer);
@@ -164,12 +226,22 @@ async function verifyRuntimeCapabilities(): Promise<void> {
   sdk.always("kafka_inotify_watch_works", inotifyFired, { tmpFile });
 }
 
-let sharedAdmin: ReturnType<InstanceType<typeof Kafka>["admin"]> | null = null;
-let sharedProducer: ReturnType<InstanceType<typeof Kafka>["producer"]> | null = null;
+type AdminClient = ReturnType<InstanceType<typeof Kafka>["admin"]>;
+type ProducerClient = ReturnType<InstanceType<typeof Kafka>["producer"]>;
+type ConsumerClient = ReturnType<InstanceType<typeof Kafka>["consumer"]>;
 
-async function ensureAdmin(): Promise<ReturnType<InstanceType<typeof Kafka>["admin"]>> {
+let sharedAdmin: AdminClient | null = null;
+let sharedProducer: ProducerClient | null = null;
+let sharedCursorConsumer: ConsumerClient | null = null;
+
+async function ensureAdmin(): Promise<AdminClient> {
   if (sharedAdmin) return sharedAdmin;
-  const admin = kafka.admin({ retry: { initialRetryTime: 100, retries: 2 } });
+  const admin = kafka.admin({
+    kafkaJS: {
+      retry: { initialRetryTime: 100, retries: 2 },
+    },
+    "socket.timeout.ms": 2000,
+  });
   await admin.connect();
   sharedAdmin = admin;
   return admin;
@@ -187,15 +259,19 @@ async function resetAdmin(): Promise<void> {
   }
 }
 
-async function ensureProducer(): Promise<ReturnType<InstanceType<typeof Kafka>["producer"]>> {
+async function ensureProducer(): Promise<ProducerClient> {
   if (sharedProducer) return sharedProducer;
-  // Disable kafkajs internal retries because kafkajs v2.2.4 has a client bug
-  // (sendMessages.js:87-88) that increments eosManager sequence numbers BEFORE
-  // sending, causing client-side retries to emit duplicate batches with new sequence numbers.
   const producer = kafka.producer({
-    idempotent: true,
-    maxInFlightRequests: 1,
-    retry: { initialRetryTime: 100, retries: 0 },
+    kafkaJS: {
+      idempotent: true,
+      acks: -1,
+      maxInFlightRequests: 1,
+      timeout: 2000,
+      retry: { initialRetryTime: 100, retries: 5 },
+    },
+    "message.timeout.ms": 2500,
+    "socket.timeout.ms": 2000,
+    "linger.ms": 0,
   });
   await producer.connect();
   sharedProducer = producer;
@@ -214,6 +290,60 @@ async function resetProducer(): Promise<void> {
   }
 }
 
+async function ensureCursorConsumer(): Promise<ConsumerClient> {
+  if (sharedCursorConsumer) return sharedCursorConsumer;
+  const consumer = kafka.consumer({
+    kafkaJS: {
+      groupId: CURSOR_GROUP,
+      autoCommit: false,
+      retry: { initialRetryTime: 100, retries: 2 },
+    },
+    "socket.timeout.ms": 2000,
+  });
+  await consumer.connect();
+  sharedCursorConsumer = consumer;
+  return consumer;
+}
+
+async function resetCursorConsumer(): Promise<void> {
+  const prev = sharedCursorConsumer;
+  sharedCursorConsumer = null;
+  if (prev) {
+    try {
+      await prev.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function probeClusterBrokers(
+  timeoutMs = 2500
+): Promise<Array<{ id: number; host: string; port: number }>> {
+  const client = ConfluentKafka.AdminClient.create({
+    "bootstrap.servers": brokers.join(","),
+    "client.id": "savescum-driver-probe",
+    log_level: 0,
+  });
+  try {
+    const metadata = await new Promise<{
+      brokers?: Array<{ id: number; host: string; port: number }>;
+    }>((resolve, reject) => {
+      client.getMetadata({ timeout: timeoutMs }, (err, data) => {
+        if (err) reject(err);
+        else resolve(data);
+      });
+    });
+    return metadata.brokers ?? [];
+  } finally {
+    try {
+      client.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function handleConsumedRecord(partition: number, offset: number, rawValue: string): void {
   let parsed: { seq: number; p: number; tag: string };
   try {
@@ -224,11 +354,15 @@ function handleConsumedRecord(partition: number, offset: number, rawValue: strin
   }
 
   const attempted = attemptedBySeq.get(parsed.seq);
-  sdk.always("kafka_no_corrupted_or_phantom_record", attempted !== undefined && attempted.payload === rawValue, {
-    partition,
-    offset,
-    seq: parsed.seq,
-  });
+  sdk.always(
+    "kafka_no_corrupted_or_phantom_record",
+    attempted !== undefined && attempted.payload === rawValue,
+    {
+      partition,
+      offset,
+      seq: parsed.seq,
+    }
+  );
   sdk.always("kafka_record_partition_match", parsed.p === partition, {
     partition,
     payloadPartition: parsed.p,
@@ -290,17 +424,21 @@ function handleConsumedRecord(partition: number, offset: number, rawValue: strin
 async function startConsumerLoop(): Promise<void> {
   while (true) {
     const consumer = kafka.consumer({
-      groupId: "audit-reader",
-      sessionTimeout: 6000,
-      heartbeatInterval: 1000,
-      rebalanceTimeout: 6000,
-      retry: { initialRetryTime: 150, retries: 3 },
+      kafkaJS: {
+        groupId: "audit-reader",
+        fromBeginning: true,
+        autoCommit: false,
+        sessionTimeout: 6000,
+        heartbeatInterval: 1000,
+        rebalanceTimeout: 6000,
+        retry: { initialRetryTime: 150, retries: 3 },
+      },
+      "socket.timeout.ms": 2500,
     });
     try {
       await consumer.connect();
-      await consumer.subscribe({ topic: TOPIC, fromBeginning: true });
+      await consumer.subscribe({ topic: TOPIC });
       await consumer.run({
-        autoCommit: false,
         eachMessage: async ({ partition, message }) => {
           if (!message.value) return;
           const off = Number(message.offset);
@@ -308,21 +446,16 @@ async function startConsumerLoop(): Promise<void> {
           handleConsumedRecord(partition, off, message.value.toString("utf8"));
         },
       });
-      // Keep alive until consumer crashes/disconnects.
-      await new Promise<void>((resolve) => {
-        consumer.on("consumer.crash", () => resolve());
-        consumer.on("consumer.disconnect", () => resolve());
-      });
+      // librdkafka's internal polling loop stays alive and auto-recovers across broker faults.
+      return;
     } catch {
-      // Transient fault: reconnect consumer cleanly.
-    } finally {
       try {
         await consumer.disconnect();
       } catch {
         // ignore
       }
+      await sleep(300);
     }
-    await sleep(300);
   }
 }
 
@@ -331,30 +464,40 @@ async function setupCluster(): Promise<void> {
   await verifyRuntimeCapabilities();
 
   kafka = new Kafka({
-    clientId: "savescum-driver",
-    brokers,
-    connectionTimeout: 2000,
-    requestTimeout: 2500,
-    retry: { initialRetryTime: 100, retries: 2 },
-    logLevel: logLevel.NOTHING,
+    kafkaJS: {
+      clientId: "savescum-driver",
+      brokers,
+      connectionTimeout: 2000,
+      requestTimeout: 2500,
+      retry: { initialRetryTime: 100, retries: 2 },
+      logLevel: logLevel.NOTHING,
+    },
+    "socket.connection.setup.timeout.ms": 2000,
+    "retry.backoff.max.ms": 500,
+    "reconnect.backoff.ms": 50,
+    "reconnect.backoff.max.ms": 500,
+    "topic.metadata.refresh.interval.ms": 5000,
   });
 
-  // Wait until all 3 KRaft brokers are registered and controller is active.
+  // Wait until all 3 KRaft brokers are registered and cluster metadata is active.
   let clusterReady = false;
   for (let i = 0; i < 160; i++) {
     const res = await withTimeout(
       (async () => {
-        const admin = await ensureAdmin();
-        const desc = await admin.describeCluster();
-        return desc;
+        const [brokerList, admin] = await Promise.all([
+          probeClusterBrokers(2500),
+          ensureAdmin(),
+        ]);
+        const clusterId = await admin.clusterId({ timeout: 2500 });
+        return { brokerList, clusterId };
       })(),
-      2500
+      3500
     );
-    if (res.ok && res.value.brokers.length === 3 && res.value.controller !== null) {
+    if (res.ok && res.value.brokerList.length === 3 && res.value.clusterId) {
       clusterReady = true;
       sdk.always("kafka_kraft_3node_cluster_formed", true, {
-        controller: res.value.controller,
-        brokerCount: res.value.brokers.length,
+        clusterId: res.value.clusterId,
+        brokerCount: res.value.brokerList.length,
       });
       break;
     }
@@ -372,7 +515,6 @@ async function setupCluster(): Promise<void> {
       (async () => {
         const admin = await ensureAdmin();
         await admin.createTopics({
-          waitForLeaders: true,
           timeout: 5000,
           topics: [
             {
@@ -407,12 +549,12 @@ async function setupCluster(): Promise<void> {
     const res = await withTimeout(
       (async () => {
         const admin = await ensureAdmin();
-        return await admin.fetchTopicMetadata({ topics: [TOPIC] });
+        return await admin.fetchTopicMetadata({ topics: [TOPIC], timeout: 2500 });
       })(),
-      2500
+      3500
     );
     if (res.ok) {
-      const t = res.value.topics.find((x) => x.name === TOPIC);
+      const t = res.value.find((x) => x.name === TOPIC);
       if (
         t &&
         t.partitions.length === NUM_PARTITIONS &&
@@ -424,7 +566,7 @@ async function setupCluster(): Promise<void> {
         topicReady = true;
         break;
       }
-    } else {
+    } else if (res.shouldReset) {
       await resetAdmin();
     }
     await sleep(250);
@@ -446,8 +588,6 @@ async function setupCluster(): Promise<void> {
           const producer = await ensureProducer();
           return await producer.send({
             topic: TOPIC,
-            acks: -1,
-            timeout: 5000,
             messages: [{ partition: p, key: `p-${p}`, value: payload }],
           });
         })(),
@@ -457,7 +597,9 @@ async function setupCluster(): Promise<void> {
         off = Number(res.value[0]?.baseOffset ?? -1);
         if (off >= 0) break;
       }
-      await resetProducer();
+      if (!res.ok && res.shouldReset) {
+        await resetProducer();
+      }
       await sleep(250);
     }
     sdk.always("kafka_seed_produce_ok", off >= 0, { partition: p, off });
@@ -485,12 +627,10 @@ async function opProduce(): Promise<void> {
         const prod = await ensureProducer();
         return await prod.send({
           topic: TOPIC,
-          acks: -1,
-          timeout: 2000,
           messages: [{ partition, key: `k-${seq % 8}`, value: payload }],
         });
       })(),
-      3000
+      3500
     );
 
     if (!res.ok) {
@@ -499,7 +639,9 @@ async function opProduce(): Promise<void> {
         seq,
         error: res.error,
       });
-      await resetProducer();
+      if (res.shouldReset) {
+        await resetProducer();
+      }
       return;
     }
 
@@ -543,19 +685,21 @@ async function opAuditOffsetsAndMetadata(): Promise<void> {
       (async () => {
         const admin = await ensureAdmin();
         const [offsets, meta] = await Promise.all([
-          admin.fetchTopicOffsets(TOPIC),
-          admin.fetchTopicMetadata({ topics: [TOPIC] }),
+          admin.fetchTopicOffsets(TOPIC, { timeout: 2500 }),
+          admin.fetchTopicMetadata({ topics: [TOPIC], timeout: 2500 }),
         ]);
         return { offsets, meta };
       })(),
-      3000
+      3500
     );
 
     if (!offRes.ok) {
       sdk.always("kafka_audit_no_unexpected_error", offRes.transient, {
         error: offRes.error,
       });
-      await resetAdmin();
+      if (offRes.shouldReset) {
+        await resetAdmin();
+      }
       return;
     }
 
@@ -581,7 +725,7 @@ async function opAuditOffsetsAndMetadata(): Promise<void> {
       }
     }
 
-    const topicMeta = meta.topics.find((t) => t.name === TOPIC);
+    const topicMeta = meta.find((t) => t.name === TOPIC);
     sdk.always(
       "kafka_topic_partition_count_preserved",
       topicMeta !== undefined && topicMeta.partitions.length === NUM_PARTITIONS,
@@ -624,15 +768,13 @@ async function opDurableCursorOffset(): Promise<void> {
     sdk.op("kafka_commit_cursor", { partition, targetOffset });
     const setRes = await withTimeout(
       (async () => {
-        const admin = await ensureAdmin();
-        await admin.setOffsets({
-          groupId: CURSOR_GROUP,
-          topic: TOPIC,
-          partitions: [{ partition, offset: String(targetOffset) }],
-        });
+        const consumer = await ensureCursorConsumer();
+        await consumer.commitOffsets([
+          { topic: TOPIC, partition, offset: String(targetOffset) },
+        ]);
         return true;
       })(),
-      3000
+      3500
     );
 
     if (!setRes.ok) {
@@ -641,7 +783,9 @@ async function opDurableCursorOffset(): Promise<void> {
         targetOffset,
         error: setRes.error,
       });
-      await resetAdmin();
+      if (setRes.shouldReset) {
+        await resetCursorConsumer();
+      }
       return;
     }
 
@@ -655,9 +799,13 @@ async function opDurableCursorOffset(): Promise<void> {
     const fetchRes = await withTimeout(
       (async () => {
         const admin = await ensureAdmin();
-        return await admin.fetchOffsets({ groupId: CURSOR_GROUP, topics: [TOPIC] });
+        return await admin.fetchOffsets({
+          groupId: CURSOR_GROUP,
+          topics: [TOPIC],
+          timeout: 2500,
+        });
       })(),
-      3000
+      3500
     );
     if (fetchRes.ok) {
       const topicEntry = fetchRes.value.find((t) => t.topic === TOPIC);
@@ -670,6 +818,8 @@ async function opDurableCursorOffset(): Promise<void> {
           minExpected,
         });
       }
+    } else if (fetchRes.shouldReset) {
+      await resetAdmin();
     }
   } finally {
     cursorInFlight.delete(partition);

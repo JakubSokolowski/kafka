@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "kafkajs": "^2.2.4"
+    "@confluentinc/kafka-javascript": "^1.11.1"
   }
 }
