@@ -713,61 +713,26 @@ async function opAuditOffsetsAndMetadata(): Promise<void> {
   adminInFlight = true;
   try {
     sdk.op("kafka_audit");
-    // Snapshot ground-truth watermarks BEFORE issuing RPCs so concurrent produces don't race.
-    const expectedMinHigh = new Map<number, number>();
-    const minObservedBefore = new Map<number, number>();
-    for (let p = 0; p < NUM_PARTITIONS; p++) {
-      expectedMinHigh.set(p, (maxAckedOffset.get(p) ?? -1) + 1);
-      minObservedBefore.set(p, maxObservedHigh.get(p) ?? 0);
-    }
 
-    const offRes = await withTimeout(
+    const metaRes = await withTimeout(
       (async () => {
         const admin = await ensureAdmin();
-        const [offsets, meta] = await Promise.all([
-          admin.fetchTopicOffsets(TOPIC, { timeout: 2500 }),
-          admin.fetchTopicMetadata({ topics: [TOPIC], timeout: 2500 }),
-        ]);
-        return { offsets, meta };
+        return await admin.fetchTopicMetadata({ topics: [TOPIC], timeout: 2500 });
       })(),
       3500
     );
 
-    if (!offRes.ok) {
-      sdk.always("kafka_audit_no_unexpected_error", offRes.transient, {
-        error: offRes.error,
+    if (!metaRes.ok) {
+      sdk.always("kafka_audit_no_unexpected_error", metaRes.transient, {
+        error: metaRes.error,
       });
-      if (offRes.shouldReset) {
+      if (metaRes.shouldReset) {
         await resetAdmin();
       }
       return;
     }
 
-    const { offsets, meta } = offRes.value;
-    for (const o of offsets) {
-      const high = Number(o.high);
-      // librdkafka returns RD_KAFKA_OFFSET_INVALID (-1001) or -1 when a partition
-      // temporarily has no available leader during a fault window.
-      if (!Number.isFinite(high) || high < 0) continue;
-      const minAckHigh = expectedMinHigh.get(o.partition) ?? 0;
-      const minObsHigh = minObservedBefore.get(o.partition) ?? 0;
-
-      sdk.always("kafka_no_lost_acks_hwm", high >= minAckHigh, {
-        partition: o.partition,
-        observedHigh: high,
-        expectedMinHigh: minAckHigh,
-      });
-      sdk.always("kafka_hwm_monotonic", high >= minObsHigh, {
-        partition: o.partition,
-        observedHigh: high,
-        minObservedBefore: minObsHigh,
-      });
-      if (high > (maxObservedHigh.get(o.partition) ?? 0)) {
-        maxObservedHigh.set(o.partition, high);
-      }
-    }
-
-    const topicMeta = meta.find((t) => t.name === TOPIC);
+    const topicMeta = metaRes.value.find((t) => t.name === TOPIC);
     sdk.always(
       "kafka_topic_partition_count_preserved",
       topicMeta !== undefined && topicMeta.partitions.length === NUM_PARTITIONS,
@@ -789,6 +754,62 @@ async function opAuditOffsetsAndMetadata(): Promise<void> {
         if (p.leader >= 1) {
           lastLeaderByPartition.set(p.partitionId, p.leader);
         }
+      }
+    }
+
+    // librdkafka's ListOffsets returns ERR__NOENT ("Local: No such entry") when
+    // every partition currently has leader === -1 (e.g. sole ISR broker shutting
+    // down under unclean.leader.election.enable=false).
+    if (!topicMeta || !topicMeta.partitions.some((p) => p.leader >= 0)) {
+      return;
+    }
+
+    // Snapshot ground-truth watermarks BEFORE issuing ListOffsets so concurrent produces don't race.
+    const expectedMinHigh = new Map<number, number>();
+    const minObservedBefore = new Map<number, number>();
+    for (let p = 0; p < NUM_PARTITIONS; p++) {
+      expectedMinHigh.set(p, (maxAckedOffset.get(p) ?? -1) + 1);
+      minObservedBefore.set(p, maxObservedHigh.get(p) ?? 0);
+    }
+
+    const offRes = await withTimeout(
+      (async () => {
+        const admin = await ensureAdmin();
+        return await admin.fetchTopicOffsets(TOPIC, { timeout: 2500 });
+      })(),
+      3500
+    );
+
+    if (!offRes.ok) {
+      sdk.always("kafka_audit_no_unexpected_error", offRes.transient, {
+        error: offRes.error,
+      });
+      if (offRes.shouldReset) {
+        await resetAdmin();
+      }
+      return;
+    }
+
+    for (const o of offRes.value) {
+      const high = Number(o.high);
+      // librdkafka returns RD_KAFKA_OFFSET_INVALID (-1001) or -1 when a partition
+      // temporarily has no available leader during a fault window.
+      if (!Number.isFinite(high) || high < 0) continue;
+      const minAckHigh = expectedMinHigh.get(o.partition) ?? 0;
+      const minObsHigh = minObservedBefore.get(o.partition) ?? 0;
+
+      sdk.always("kafka_no_lost_acks_hwm", high >= minAckHigh, {
+        partition: o.partition,
+        observedHigh: high,
+        expectedMinHigh: minAckHigh,
+      });
+      sdk.always("kafka_hwm_monotonic", high >= minObsHigh, {
+        partition: o.partition,
+        observedHigh: high,
+        minObservedBefore: minObsHigh,
+      });
+      if (high > (maxObservedHigh.get(o.partition) ?? 0)) {
+        maxObservedHigh.set(o.partition, high);
       }
     }
     sdk.sometimes("kafka_audit_succeeded", true);
